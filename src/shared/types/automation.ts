@@ -4,6 +4,8 @@ export type AutomationStatus =
   | 'waiting-for-vpn'
   | 'connecting'
   | 'connected'
+  | 'waiting-to-disconnect'
+  | 'disconnecting'
   | 'blocked'
   | 'suspended'
   | 'error';
@@ -19,6 +21,7 @@ export interface AutomationState {
   primaryVpnId: string | null;
   ownedVpnId: string | null;
   matchedDomainCount: number;
+  disconnectRemainingSeconds: number | null;
   error: string | null;
   updatedAt: string | null;
 }

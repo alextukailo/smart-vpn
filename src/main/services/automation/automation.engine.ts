@@ -3,32 +3,54 @@ import {
   type AppSettings,
   type AutomationState,
   type BrowserMonitoringState,
+  type BrowserMonitoringSnapshot,
 } from '../../../shared/types';
+import { type IClock, systemClock } from '../../lib/clock/clock';
+
 
 import { type SettingsService } from '../settings';
 import { type VpnService } from '../vpn';
 
+const RETRY_DELAY_MS = 15_000;
+
+const MAX_SNAPSHOT_AGE_MS = 10_000;
+
+type AutomationVpnService = Pick<
+  VpnService,
+  'list' | 'connect' | 'disconnect' | 'getStatus'
+>;
+
+const createInitialState = (): AutomationState => ({
+  status: 'disabled',
+  ownership: 'none',
+  primaryVpnId: null,
+  ownedVpnId: null,
+  matchedDomainCount: 0,
+  disconnectRemainingSeconds: null,
+  error: null,
+  updatedAt: null,
+});
+
 export class AutomationEngine {
-  private state: AutomationState = {
-    status: 'disabled',
-    ownership: 'none',
-    primaryVpnId: null,
-    ownedVpnId: null,
-    matchedDomainCount: 0,
-    error: null,
-    updatedAt: null,
-  };
+  private state = createInitialState();
 
   private pendingEvaluation:
     Promise<AutomationState> | null = null;
 
   private suspendedVpnId: string | null = null;
 
+  private noMatchSince: number | null = null;
+
+  private lastScanTimestamp: number | null = null;
+
+  private retryNotBefore = 0;
+
   private generation = 0;
 
   constructor(
     private readonly settingsService: Pick<SettingsService, 'get'>,
-    private readonly vpnService: Pick<VpnService, 'list' | 'connect' | 'getStatus'>,
+    private readonly vpnService: AutomationVpnService,
+    private readonly clock: IClock = systemClock,
   ) {}
 
   getState(): AutomationState {
@@ -54,20 +76,21 @@ export class AutomationEngine {
     return this.pendingEvaluation;
   }
 
+  async waitForIdle(): Promise<void> {
+    await this.pendingEvaluation;
+  }
+
   reset(): AutomationState {
     this.generation += 1;
 
     this.suspendedVpnId = null;
+    this.noMatchSince = null;
+    this.lastScanTimestamp = null;
+    this.retryNotBefore = 0;
 
-    this.state = {
-      status: 'disabled',
-      ownership: 'none',
-      primaryVpnId: null,
-      ownedVpnId: null,
-      matchedDomainCount: 0,
-      error: null,
-      updatedAt: new Date().toISOString(),
-    };
+    this.state = createInitialState();
+
+    this.updateState({});
 
     return this.getState();
   }
@@ -77,10 +100,11 @@ export class AutomationEngine {
 
     this.suspendedVpnId = vpnId;
 
+    this.cancelDisconnection();
+    this.releaseOwnership();
+
     this.updateState({
       status: 'suspended',
-      ownership: 'none',
-      ownedVpnId: null,
       error: null,
     });
 
@@ -100,11 +124,7 @@ export class AutomationEngine {
 
       const primaryVpnId = settings.primaryVpnId;
 
-      if (this.state.primaryVpnId !== primaryVpnId) {
-        this.releaseOwnership();
-
-        this.suspendedVpnId = null;
-      }
+      this.handlePrimaryVpnChange(primaryVpnId);
 
       this.updateState({
         primaryVpnId,
@@ -112,7 +132,11 @@ export class AutomationEngine {
       });
 
       if (!settings.automation.enabled) {
+        this.cancelDisconnection();
         this.releaseOwnership();
+
+        this.suspendedVpnId = null;
+        this.retryNotBefore = 0;
 
         this.updateState({
           status: 'disabled',
@@ -123,6 +147,7 @@ export class AutomationEngine {
       }
 
       if (primaryVpnId === null) {
+        this.cancelDisconnection();
         this.releaseOwnership();
 
         this.updateState({
@@ -133,10 +158,15 @@ export class AutomationEngine {
         return this.getState();
       }
 
+      const snapshot = monitoring.snapshot;
+
       if (
         monitoring.status !== 'running' ||
-        monitoring.snapshot === null
+        snapshot === null ||
+        !this.isFreshSnapshot(snapshot)
       ) {
+        this.cancelDisconnection();
+
         this.updateState({
           status: 'suspended',
           matchedDomainCount: 0,
@@ -145,14 +175,31 @@ export class AutomationEngine {
         return this.getState();
       }
 
+      const scanTimestamp = Date.parse(
+        snapshot.checkedAt,
+      );
+
+      if (
+        this.lastScanTimestamp !== null &&
+        scanTimestamp <= this.lastScanTimestamp
+      ) {
+        return this.getState();
+      }
+
+      this.lastScanTimestamp = scanTimestamp;
+
       const matchedDomainCount =
-        monitoring.snapshot.matchedDomains.length;
+        snapshot.matchedDomains.length;
+
+      const hasMatches = matchedDomainCount > 0;
 
       this.updateState({
         matchedDomainCount,
       });
 
-      if (matchedDomainCount === 0) {
+      if (hasMatches) {
+        this.cancelDisconnection();
+      } else {
         this.suspendedVpnId = null;
       }
 
@@ -170,6 +217,7 @@ export class AutomationEngine {
         !primaryConnection ||
         !primaryConnection.enabled
       ) {
+        this.cancelDisconnection();
         this.releaseOwnership();
 
         this.updateState({
@@ -187,31 +235,45 @@ export class AutomationEngine {
         return this.getState();
       }
 
-      if (currentStatus === 'connected') {
-        const owned =
-          this.state.ownedVpnId === primaryVpnId;
+      if (!this.isFreshSnapshot(snapshot)) {
+        this.cancelDisconnection();
 
         this.updateState({
-          status: 'connected',
-          ownership: owned ? 'automation' : 'external',
+          status: 'suspended',
         });
 
         return this.getState();
       }
 
-      if (
-        currentStatus === 'disconnected' &&
-        this.state.ownedVpnId === primaryVpnId
-      ) {
+      if (currentStatus === 'connected') {
+        await this.handleConnectedVpn(
+          settings,
+          snapshot,
+          primaryVpnId,
+          hasMatches,
+          generation,
+        );
+
+        return this.getState();
+      }
+
+      this.cancelDisconnection();
+
+      const wasConnected =
+        this.state.ownership !== 'none';
+
+      if (currentStatus === 'disconnected') {
         this.releaseOwnership();
 
-        if (matchedDomainCount > 0) {
+        if (wasConnected && hasMatches) {
           this.suspendedVpnId = primaryVpnId;
         }
       }
 
-      if (matchedDomainCount === 0) {
-        this.releaseOwnership();
+      if (!hasMatches) {
+        if (currentStatus !== 'disconnected') {
+          this.releaseOwnership();
+        }
 
         this.updateState({
           status: 'idle',
@@ -229,6 +291,8 @@ export class AutomationEngine {
       }
 
       if (currentStatus !== 'disconnected') {
+        this.releaseOwnership();
+
         this.updateState({
           status: 'blocked',
           error: `Primary VPN status: ${currentStatus}`,
@@ -236,8 +300,6 @@ export class AutomationEngine {
 
         return this.getState();
       }
-
-      this.releaseOwnership();
 
       const conflictingConnection = connections.find(
         (connection) =>
@@ -254,35 +316,77 @@ export class AutomationEngine {
         return this.getState();
       }
 
-      const latestSettings = await this.settingsService.get();
-
-      if (!this.isCurrentGeneration(generation)) {
-        return this.getState();
-      }
-
-      if (!this.isConfigurationCurrent(settings, latestSettings)) {
+      if (this.clock.now() < this.retryNotBefore) {
         this.updateState({
-          status: 'suspended',
+          status: 'error',
+          error: 'VPN activation failed. Waiting before retry.',
         });
 
         return this.getState();
       }
 
+      await this.connectPrimaryVpn(
+        settings,
+        snapshot,
+        primaryVpnId,
+        generation,
+      );
+    } catch {
+      if (this.isCurrentGeneration(generation)) {
+        this.cancelDisconnection();
+
+        this.updateState({
+          status: 'error',
+          error: 'Automatic VPN evaluation failed.',
+        });
+      }
+    }
+
+    return this.getState();
+  }
+
+  private async connectPrimaryVpn(
+    settings: AppSettings,
+    snapshot: BrowserMonitoringSnapshot,
+    vpnId: string,
+    generation: number,
+  ): Promise<void> {
+    const latestSettings = await this.settingsService.get();
+
+    if (!this.isCurrentGeneration(generation)) {
+      return;
+    }
+
+    if (
+      !this.isConfigurationCurrent(settings, latestSettings) ||
+      !this.isFreshSnapshot(snapshot)
+    ) {
       this.updateState({
-        status: 'connecting',
+        status: 'suspended',
       });
 
-      const result = await this.vpnService.connect(
-        primaryVpnId,
-      );
+      return;
+    }
+
+    this.updateState({
+      status: 'connecting',
+    });
+
+    try {
+      const result = await this.vpnService.connect(vpnId);
 
       if (!this.isCurrentGeneration(generation)) {
-        return this.getState();
+        return;
       }
 
-      if (result.status !== 'connected') {
+      if (
+        result.id !== vpnId ||
+        result.status !== 'connected'
+      ) {
         throw new Error('VPN connection was not confirmed');
       }
+
+      this.retryNotBefore = 0;
 
       this.updateState({
         status: 'connected',
@@ -292,21 +396,195 @@ export class AutomationEngine {
           : 'external',
 
         ownedVpnId: result.changed
-          ? primaryVpnId
+          ? vpnId
           : null,
 
         error: null,
       });
     } catch {
-      if (this.isCurrentGeneration(generation)) {
-        this.updateState({
-          status: 'error',
-          error: 'Automatic VPN activation failed.',
-        });
+      if (!this.isCurrentGeneration(generation)) {
+        return;
       }
+
+      this.releaseOwnership();
+
+      this.retryNotBefore =
+        this.clock.now() + RETRY_DELAY_MS;
+
+      this.updateState({
+        status: 'error',
+        error: 'Automatic VPN activation failed.',
+      });
+    }
+  }
+
+  private async handleConnectedVpn(
+    settings: AppSettings,
+    snapshot: BrowserMonitoringSnapshot,
+    vpnId: string,
+    hasMatches: boolean,
+    generation: number,
+  ): Promise<void> {
+    const owned =
+      this.state.ownedVpnId === vpnId;
+
+    this.updateState({
+      status: 'connected',
+      ownership: owned ? 'automation' : 'external',
+      error: null,
+    });
+
+    if (
+      !owned ||
+      hasMatches ||
+      !settings.automation.autoDisconnect
+    ) {
+      this.cancelDisconnection();
+
+      return;
     }
 
-    return this.getState();
+    if (this.noMatchSince === null) {
+      this.noMatchSince = this.clock.now();
+    }
+
+    const delayMs =
+      settings.automation.disconnectDelaySeconds * 1_000;
+
+    const elapsedMs =
+      this.clock.now() - this.noMatchSince;
+
+    const remainingMs = Math.max(
+      0,
+      delayMs - elapsedMs,
+    );
+
+    if (remainingMs > 0) {
+      this.updateState({
+        status: 'waiting-to-disconnect',
+
+        disconnectRemainingSeconds:
+          Math.ceil(remainingMs / 1_000),
+      });
+
+      return;
+    }
+
+    const latestSettings = await this.settingsService.get();
+
+    if (!this.isCurrentGeneration(generation)) {
+      return;
+    }
+
+    if (
+      !this.isConfigurationCurrent(settings, latestSettings) ||
+      !latestSettings.automation.autoDisconnect ||
+      settings.automation.disconnectDelaySeconds !==
+        latestSettings.automation.disconnectDelaySeconds ||
+      !this.isFreshSnapshot(snapshot)
+    ) {
+      this.cancelDisconnection();
+
+      this.updateState({
+        status: 'suspended',
+      });
+
+      return;
+    }
+
+    await this.disconnectOwnedVpn(
+      vpnId,
+      generation,
+    );
+  }
+
+  private async disconnectOwnedVpn(
+    vpnId: string,
+    generation: number,
+  ): Promise<void> {
+    if (
+      !this.isCurrentGeneration(generation) ||
+      this.state.ownedVpnId !== vpnId
+    ) {
+      return;
+    }
+
+    this.cancelDisconnection();
+
+    this.updateState({
+      status: 'disconnecting',
+    });
+
+    try {
+      const result = await this.vpnService.disconnect(
+        vpnId,
+      );
+
+      if (!this.isCurrentGeneration(generation)) {
+        return;
+      }
+
+      if (
+        result.id !== vpnId ||
+        result.status !== 'disconnected'
+      ) {
+        throw new Error('VPN disconnection was not confirmed');
+      }
+
+      this.releaseOwnership();
+
+      this.updateState({
+        status: 'idle',
+        error: null,
+      });
+    } catch {
+      if (!this.isCurrentGeneration(generation)) {
+        return;
+      }
+
+      // The native session is uncertain after a failed
+      // disconnect operation. Do not retry automatically.
+      this.releaseOwnership();
+
+      this.updateState({
+        status: 'error',
+        error: 'Automatic VPN disconnection failed. Check the VPN connection manually.',
+      });
+    }
+  }
+
+  private handlePrimaryVpnChange(
+    primaryVpnId: string | null,
+  ): void {
+    if (this.state.primaryVpnId === primaryVpnId) {
+      return;
+    }
+
+    this.cancelDisconnection();
+    this.releaseOwnership();
+
+    this.retryNotBefore = 0;
+    this.lastScanTimestamp = null;
+
+    if (this.suspendedVpnId !== primaryVpnId) {
+      this.suspendedVpnId = null;
+    }
+  }
+
+  private isFreshSnapshot(
+    snapshot: BrowserMonitoringSnapshot,
+  ): boolean {
+    const timestamp = Date.parse(
+      snapshot.checkedAt,
+    );
+
+    const age = this.clock.wallNow() - timestamp;
+
+    return (
+      Number.isFinite(timestamp) &&
+      age >= 0 &&
+      age <= MAX_SNAPSHOT_AGE_MS
+    );
   }
 
   private isConfigurationCurrent(
@@ -327,6 +605,14 @@ export class AutomationEngine {
     return this.generation === generation;
   }
 
+  private cancelDisconnection(): void {
+    this.noMatchSince = null;
+
+    this.updateState({
+      disconnectRemainingSeconds: null,
+    });
+  }
+
   private releaseOwnership(): void {
     this.updateState({
       ownership: 'none',
@@ -340,7 +626,10 @@ export class AutomationEngine {
     this.state = {
       ...this.state,
       ...state,
-      updatedAt: new Date().toISOString(),
+
+      updatedAt: new Date(
+        this.clock.wallNow(),
+      ).toISOString(),
     };
   }
 }
