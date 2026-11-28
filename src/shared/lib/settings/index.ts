@@ -5,3 +5,7 @@ export {
 export {
   isValidSettings,
 } from './validate-settings';
+
+export {
+  isValidAutomationSettings,
+} from './validate-automation-settings';

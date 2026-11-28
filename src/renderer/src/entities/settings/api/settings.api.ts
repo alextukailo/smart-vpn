@@ -1,5 +1,6 @@
 import {
   type AppSettings,
+  type AutomationSettings,
   type CreateDomainRuleInput,
   type UpdateDomainRuleInput,
 } from '@shared/types';
@@ -31,5 +32,11 @@ export const settingsApi = {
     id: string,
   ): Promise<AppSettings> => {
     return window.api.settings.removeDomain(id);
+  },
+
+  updateAutomation: (
+    input: AutomationSettings,
+  ): Promise<AppSettings> => {
+    return window.api.settings.updateAutomation(input);
   },
 };

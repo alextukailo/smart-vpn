@@ -7,6 +7,7 @@ import {
 
 import {
   createDefaultSettings,
+  isValidAutomationSettings,
 } from '@shared/lib/settings';
 
 import { normalizeDomain } from '@shared/lib/domain';
@@ -51,10 +52,15 @@ export const createMockApi = (
   initialSettings = createDefaultSettings(),
 ): SmartVpnApi => {
   let connections = structuredClone(initialConnections);
-  let settings: AppSettings = structuredClone(initialSettings);
+
+  let settings: AppSettings =
+    structuredClone(initialSettings);
+
   let domainCounter = 0;
 
-  const getConnection = (id: string): VpnConnection => {
+  const getConnection = (
+    id: string,
+  ): VpnConnection => {
     const connection = connections.find(
       (item) => item.id === id,
     );
@@ -285,6 +291,56 @@ export const createMockApi = (
           domains: settings.domains.filter(
             (rule) => rule.id !== id,
           ),
+        };
+
+        return structuredClone(settings);
+      },
+
+      updateAutomation: async (input) => {
+        if (!isValidAutomationSettings(input)) {
+          throw new Error('Invalid automation settings');
+        }
+
+        if (input.enabled) {
+          if (settings.primaryVpnId === null) {
+            throw new Error(
+              'Select a primary VPN before enabling automation',
+            );
+          }
+
+          if (
+            !settings.domains.some(
+              (rule) => rule.enabled,
+            )
+          ) {
+            throw new Error(
+              'Add at least one enabled domain rule',
+            );
+          }
+
+          const connection = getConnection(
+            settings.primaryVpnId,
+          );
+
+          if (!connection.enabled) {
+            throw new Error('VPN connection is disabled');
+          }
+        }
+
+        settings = {
+          ...settings,
+
+          automation: {
+            enabled: input.enabled,
+
+            autoDisconnect: input.autoDisconnect,
+
+            disconnectDelaySeconds:
+              input.disconnectDelaySeconds,
+
+            pollingIntervalSeconds:
+              input.pollingIntervalSeconds,
+          },
         };
 
         return structuredClone(settings);

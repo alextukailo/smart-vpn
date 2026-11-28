@@ -1,8 +1,13 @@
 
 import {
+  type AutomationSettings,
   type CreateDomainRuleInput,
   type UpdateDomainRuleInput,
 } from '../../shared/types';
+
+import {
+  isValidAutomationSettings,
+} from '../../shared/lib/settings';
 
 const containsControlCharacters = (
   value: string,
@@ -75,7 +80,9 @@ export const validateCreateDomainInput = (
 
   return {
     domain: value.domain,
-    includeSubdomains: value.includeSubdomains,
+
+    includeSubdomains:
+      value.includeSubdomains,
   };
 };
 
@@ -95,5 +102,25 @@ export const validateUpdateDomainInput = (
     id: validateDomainId(value.id),
 
     enabled: value.enabled,
+  };
+};
+
+export const validateAutomationInput = (
+  value: unknown,
+): AutomationSettings => {
+  if (!isValidAutomationSettings(value)) {
+    throw new Error('Invalid automation settings');
+  }
+
+  return {
+    enabled: value.enabled,
+
+    autoDisconnect: value.autoDisconnect,
+
+    disconnectDelaySeconds:
+      value.disconnectDelaySeconds,
+
+    pollingIntervalSeconds:
+      value.pollingIntervalSeconds,
   };
 };

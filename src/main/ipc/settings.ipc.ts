@@ -13,6 +13,7 @@ import {
   validateDomainId,
   validateCreateDomainInput,
   validateUpdateDomainInput,
+  validateAutomationInput,
 } from './validate-arguments';
 
 export const registerSettingsIpc = (
@@ -51,9 +52,9 @@ export const registerSettingsIpc = (
     ): Promise<AppSettings> => {
       validateSender(event);
 
-      const input = validateCreateDomainInput(value);
-
-      return settingsService.addDomain(input);
+      return settingsService.addDomain(
+        validateCreateDomainInput(value),
+      );
     },
   );
 
@@ -65,9 +66,9 @@ export const registerSettingsIpc = (
     ): Promise<AppSettings> => {
       validateSender(event);
 
-      const input = validateUpdateDomainInput(value);
-
-      return settingsService.updateDomain(input);
+      return settingsService.updateDomain(
+        validateUpdateDomainInput(value),
+      );
     },
   );
 
@@ -79,9 +80,23 @@ export const registerSettingsIpc = (
     ): Promise<AppSettings> => {
       validateSender(event);
 
-      const id = validateDomainId(value);
+      return settingsService.removeDomain(
+        validateDomainId(value),
+      );
+    },
+  );
 
-      return settingsService.removeDomain(id);
+  ipcMain.handle(
+    IPC_CHANNELS.SETTINGS.UPDATE_AUTOMATION,
+    async (
+      event,
+      value: unknown,
+    ): Promise<AppSettings> => {
+      validateSender(event);
+
+      return settingsService.updateAutomation(
+        validateAutomationInput(value),
+      );
     },
   );
 };

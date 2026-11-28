@@ -59,6 +59,11 @@ const api: SmartVpnApi = {
       IPC_CHANNELS.SETTINGS.REMOVE_DOMAIN,
       id,
     ),
+
+    updateAutomation: (input) => ipcRenderer.invoke(
+      IPC_CHANNELS.SETTINGS.UPDATE_AUTOMATION,
+      input,
+    ),
   },
 
   monitoring: {

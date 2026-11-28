@@ -16,6 +16,7 @@ export const IPC_CHANNELS = {
     ADD_DOMAIN: 'settings:add-domain',
     UPDATE_DOMAIN: 'settings:update-domain',
     REMOVE_DOMAIN: 'settings:remove-domain',
+    UPDATE_AUTOMATION: 'settings:update-automation',
   },
 
   MONITORING: {

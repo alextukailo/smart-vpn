@@ -28,6 +28,10 @@ import {
   BrowserMonitoring,
 } from '@renderer/widgets/browser-monitoring';
 
+import {
+  AutomationSettingsWidget,
+} from '@renderer/widgets/automation-settings';
+
 import { Button } from '@renderer/shared/ui/button';
 
 export const DashboardPage = (): ReactElement => {
@@ -118,7 +122,7 @@ export const DashboardPage = (): ReactElement => {
               className="size-5 shrink-0"
             />
 
-            <p className="flex-1 break-words text-sm">
+            <p className="flex-1 wrap-break-word text-sm">
               {vpnMutation.error.message}
             </p>
 
@@ -169,6 +173,13 @@ export const DashboardPage = (): ReactElement => {
         />
 
         <DomainRules />
+
+        <AutomationSettingsWidget
+          connections={connections}
+          isVpnLoading={vpnQuery.isPending}
+          isVpnError={vpnQuery.isError}
+          supported={platform === 'darwin'}
+        />
       </main>
 
       <footer className="mx-auto flex w-full max-w-3xl items-center gap-2 px-6 pb-5 text-xs text-muted">

@@ -6,6 +6,10 @@ import {
 
 import { normalizeDomain } from '../domain';
 
+import {
+  isValidAutomationSettings,
+} from './validate-automation-settings';
+
 const MAX_DOMAIN_RULES = 1_000;
 
 const isRecord = (
@@ -15,19 +19,6 @@ const isRecord = (
     typeof value === 'object' &&
     value !== null &&
     !Array.isArray(value)
-  );
-};
-
-const isIntegerInRange = (
-  value: unknown,
-  min: number,
-  max: number,
-): value is number => {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= min &&
-    value <= max
   );
 };
 
@@ -105,33 +96,16 @@ export const isValidSettings = (
     automation,
   } = value;
 
-  if (
-    version !== 1 ||
-    (
-      primaryVpnId !== null &&
-      !isValidIdentifier(primaryVpnId)
-    ) ||
-    !Array.isArray(domains) ||
-    domains.length > MAX_DOMAIN_RULES ||
-    !domains.every(isValidDomainRule) ||
-    !hasUniqueDomainRules(domains) ||
-    !isRecord(automation)
-  ) {
-    return false;
-  }
-
   return (
-    typeof automation.enabled === 'boolean' &&
-    typeof automation.autoDisconnect === 'boolean' &&
-    isIntegerInRange(
-      automation.disconnectDelaySeconds,
-      0,
-      3_600,
+    version === 1 &&
+    (
+      primaryVpnId === null ||
+      isValidIdentifier(primaryVpnId)
     ) &&
-    isIntegerInRange(
-      automation.pollingIntervalSeconds,
-      1,
-      60,
-    )
+    Array.isArray(domains) &&
+    domains.length <= MAX_DOMAIN_RULES &&
+    domains.every(isValidDomainRule) &&
+    hasUniqueDomainRules(domains) &&
+    isValidAutomationSettings(automation)
   );
 };

@@ -3,6 +3,7 @@ import { type PlatformInfo } from './platform';
 
 import {
   type AppSettings,
+  type AutomationSettings,
   type CreateDomainRuleInput,
   type UpdateDomainRuleInput,
 } from './settings';
@@ -46,6 +47,10 @@ export interface SmartVpnApi {
 
     removeDomain: (
       id: string,
+    ) => Promise<AppSettings>;
+
+    updateAutomation: (
+      input: AutomationSettings,
     ) => Promise<AppSettings>;
   };
 

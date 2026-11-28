@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 
 import {
   type AppSettings,
+  type AutomationSettings,
   type CreateDomainRuleInput,
   type UpdateDomainRuleInput,
 } from '../../../shared/types';
@@ -11,6 +12,7 @@ import { normalizeDomain } from '../../../shared/lib/domain';
 
 import {
   isValidSettings,
+  isValidAutomationSettings,
 } from '../../../shared/lib/settings';
 
 import {
@@ -44,19 +46,7 @@ export class SettingsService {
       const current = await this.loadSettings();
 
       if (id !== null) {
-        const connections = await this.vpnService.list();
-
-        const connection = connections.find(
-          (item) => item.id === id,
-        );
-
-        if (!connection) {
-          throw new Error('VPN connection not found');
-        }
-
-        if (!connection.enabled) {
-          throw new Error('VPN connection is disabled');
-        }
+        await this.ensureVpnAvailable(id);
       }
 
       const next: AppSettings = {
@@ -66,10 +56,68 @@ export class SettingsService {
 
         automation: {
           ...current.automation,
+
           enabled:
             id !== null &&
             id === current.primaryVpnId &&
             current.automation.enabled,
+        },
+      };
+
+      await this.persist(next);
+
+      return structuredClone(next);
+    });
+  }
+
+  async updateAutomation(
+    input: AutomationSettings,
+  ): Promise<AppSettings> {
+    const automation = structuredClone(input);
+
+    return this.enqueue(async () => {
+      if (!isValidAutomationSettings(automation)) {
+        throw new Error('Invalid automation settings');
+      }
+
+      const current = await this.loadSettings();
+
+      if (automation.enabled) {
+        if (current.primaryVpnId === null) {
+          throw new Error(
+            'Select a primary VPN before enabling automation',
+          );
+        }
+
+        if (
+          !current.domains.some(
+            (rule) => rule.enabled,
+          )
+        ) {
+          throw new Error(
+            'Add at least one enabled domain rule',
+          );
+        }
+
+        await this.ensureVpnAvailable(
+          current.primaryVpnId,
+        );
+      }
+
+      const next: AppSettings = {
+        ...current,
+
+        automation: {
+          enabled: automation.enabled,
+
+          autoDisconnect:
+            automation.autoDisconnect,
+
+          disconnectDelaySeconds:
+            automation.disconnectDelaySeconds,
+
+          pollingIntervalSeconds:
+            automation.pollingIntervalSeconds,
         },
       };
 
@@ -185,6 +233,24 @@ export class SettingsService {
 
       return structuredClone(next);
     });
+  }
+
+  private async ensureVpnAvailable(
+    id: string,
+  ): Promise<void> {
+    const connections = await this.vpnService.list();
+
+    const connection = connections.find(
+      (item) => item.id === id,
+    );
+
+    if (!connection) {
+      throw new Error('VPN connection not found');
+    }
+
+    if (!connection.enabled) {
+      throw new Error('VPN connection is disabled');
+    }
   }
 
   private getNormalizedDomain(
